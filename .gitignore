@@ -5,4 +5,8 @@ __pycache__/
 *.part
 .env
 venv/
+.venv/
 .vscode/
+build/
+dist/
+build_assets/

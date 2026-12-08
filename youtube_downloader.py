@@ -25,6 +25,76 @@ ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
 
+def get_app_dir() -> Path:
+    """Return the directory containing the executable (or script when unfrozen)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def get_bundle_dir() -> Path:
+    """Return the PyInstaller bundle directory (_MEIPASS) or script directory."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent
+
+
+def _discover_bundled_tools():
+    """Locate bundled FFmpeg/FFprobe and QuickJS binaries and add them to PATH."""
+    bundle_dir = get_bundle_dir()
+    app_dir = get_app_dir()
+    search_dirs = [
+        bundle_dir,
+        bundle_dir / "bin",
+        app_dir,
+        app_dir / "build_assets",
+    ]
+
+    ffmpeg_dir = None
+    qjs_path = None
+
+    for candidate_dir in search_dirs:
+        if not candidate_dir.is_dir():
+            continue
+        if ffmpeg_dir is None and (candidate_dir / "ffmpeg.exe").is_file():
+            ffmpeg_dir = str(candidate_dir)
+        if qjs_path is None and (candidate_dir / "qjs.exe").is_file():
+            qjs_path = str(candidate_dir / "qjs.exe")
+
+    current_path = os.environ.get("PATH", "")
+    path_parts = [p for p in current_path.split(os.pathsep) if p]
+    for extra_dir in dict.fromkeys(d for d in (ffmpeg_dir, str(Path(qjs_path).parent) if qjs_path else None) if d):
+        if extra_dir not in path_parts:
+            path_parts.insert(0, extra_dir)
+    os.environ["PATH"] = os.pathsep.join(path_parts)
+
+    return ffmpeg_dir, qjs_path
+
+
+BUNDLED_FFMPEG_DIR, BUNDLED_QJS_PATH = _discover_bundled_tools()
+
+
+def build_base_ydl_opts(is_single: bool) -> dict:
+    """Build shared yt-dlp options with bundled FFmpeg and JS runtime support."""
+    js_runtimes = {"node": {}, "deno": {}}
+    if BUNDLED_QJS_PATH:
+        js_runtimes["quickjs"] = {"path": BUNDLED_QJS_PATH}
+    else:
+        js_runtimes["quickjs"] = {}
+
+    opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'noplaylist': is_single,
+        'nocheckcertificate': True,
+        'js_runtimes': js_runtimes,
+        'remote_components': {'ejs:github'},
+    }
+    if BUNDLED_FFMPEG_DIR:
+        opts['ffmpeg_location'] = BUNDLED_FFMPEG_DIR
+    return opts
+
+
 def format_duration(seconds):
     if not seconds:
         return "Unknown"
@@ -126,6 +196,7 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.title("YouTube Media Downloader")
         self.geometry("860x780")
         self.minsize(780, 700)
+        self._apply_window_icon()
 
         # State variables
         self.current_video_info = None
@@ -135,17 +206,29 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.cancel_requested = False
         self.last_downloaded_file = None
         self.default_download_dir = str(Path.home() / "Downloads")
-        music_player_candidate = Path(__file__).resolve().parent.parent / "Music Player"
+        app_dir = get_app_dir()
+        music_player_candidate = app_dir.parent / "Music Player"
         if music_player_candidate.exists():
             self.music_player_dir = str(music_player_candidate)
         else:
-            self.music_player_dir = str(Path(__file__).resolve().parent)
+            self.music_player_dir = str(app_dir)
 
         self._debounce_timer = None
         self._last_fetched_url = ""
 
         # UI Setup
         self._setup_ui()
+
+    def _apply_window_icon(self):
+        """Apply the application .ico window icon if available."""
+        for base_dir in (get_bundle_dir(), get_app_dir()):
+            icon_path = base_dir / "assets" / "app_icon.ico"
+            if icon_path.is_file():
+                try:
+                    self.iconbitmap(str(icon_path))
+                    return
+                except Exception:
+                    pass
 
     def _setup_ui(self):
         # Main container with scrolling support
@@ -661,15 +744,8 @@ class YouTubeDownloaderApp(ctk.CTk):
         threading.Thread(target=self._fetch_info_thread, args=(target_url, is_single), daemon=True).start()
 
     def _fetch_info_thread(self, target_url, is_single):
-        ydl_opts = {
-            'quiet': True,
-            'no_warnings': True,
-            'skip_download': True,
-            'noplaylist': is_single,
-            'nocheckcertificate': True,
-            'js_runtimes': {'node': {}},
-            'remote_components': {'ejs:github'},
-        }
+        ydl_opts = build_base_ydl_opts(is_single)
+        ydl_opts['skip_download'] = True
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -853,18 +929,13 @@ class YouTubeDownloaderApp(ctk.CTk):
     def _download_worker(self, target_url, save_dir, mode, quality_choice, embed_meta, is_single):
         outtmpl = os.path.join(save_dir, '%(title)s.%(ext)s')
 
-        ydl_opts = {
+        ydl_opts = build_base_ydl_opts(is_single)
+        ydl_opts.update({
             'outtmpl': outtmpl,
             'progress_hooks': [self._download_progress_hook],
             'postprocessor_hooks': [self._postprocessor_hook],
-            'noplaylist': is_single,
-            'nocheckcertificate': True,
             'windowsfilenames': True,
-            'quiet': True,
-            'no_warnings': True,
-            'js_runtimes': {'node': {}},
-            'remote_components': {'ejs:github'},
-        }
+        })
 
         # Configure Video vs Audio formats
         if "Video" in mode:
